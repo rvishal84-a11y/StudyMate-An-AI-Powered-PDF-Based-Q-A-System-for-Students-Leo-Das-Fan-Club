@@ -1,0 +1,344 @@
+"""
+StudyMate: AI-powered PDF Q&A (single-file version)
+---------------------------------------------------
+Features
+- Ingest one or more PDFs from a folder or list of paths
+- Extract text per page and chunk with overlap
+- Embed chunks using sentence-transformers (default: all-MiniLM-L6-v2)
+- Store vectors in FAISS with metadata (file, page, chunk id)
+- Answer questions by retrieving top-k chunks and asking an LLM for a cited answer
+- CLI usage: build index, then ask questions in a REPL
+
+Requirements (install):
+    pip install pypdf sentence-transformers faiss-cpu openai
+
+Optional (for colored CLI):
+    pip install rich
+
+Environment:
+    # If using OpenAI for the LLM answer stage, set:
+    export OPENAI_API_KEY=... 
+
+Run:
+    python studymate.py --pdf_dir ./pdfs --index_dir ./index build
+    python studymate.py --index_dir ./index ask "What is dynamic programming?"
+    # Or start an interactive Q&A REPL:
+    python studymate.py --index_dir ./index chat
+
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+import pickle
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Dict, Any, Tuple
+
+# --- PDF extraction ---
+from pypdf import PdfReader
+
+# --- Embeddings + Vector store ---
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+try:
+    import faiss  # type: ignore
+except Exception as e:  # pragma: no cover
+    faiss = None
+
+# --- Optional rich printing ---
+try:
+    from rich.console import Console
+    from rich.table import Table
+    from rich.panel import Panel
+    console = Console()
+except Exception:
+    console = None
+
+# --- LLM (OpenAI) ---
+OPENAI_MODEL_DEFAULT = "gpt-4o-mini"  # change if needed
+
+def log(msg: str) -> None:
+    if console:
+        console.print(f"[bold cyan]StudyMate[/]: {msg}")
+    else:
+        print(f"[StudyMate] {msg}")
+
+@dataclass
+class Chunk:
+    text: str
+    file: str
+    page: int
+    chunk_id: str
+
+@dataclass
+class IndexArtifacts:
+    index_path: Path
+    meta_path: Path
+    model_name: str
+
+# ---------------------- PDF utilities ----------------------
+
+def extract_pdf_pages(pdf_path: Path) -> List[Tuple[int, str]]:
+    """Return list of (page_number starting at 1, text)."""
+    reader = PdfReader(str(pdf_path))
+    pages: List[Tuple[int, str]] = []
+    for i, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        pages.append((i, text))
+    return pages
+
+
+def chunk_text(text: str, max_chars: int = 900, overlap: int = 150) -> List[str]:
+    """Simple char-based chunking with overlap. Keeps whitespace normalized."""
+    import re
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return []
+    chunks: List[str] = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(start + max_chars, n)
+        chunk = text[start:end]
+        chunks.append(chunk)
+        if end == n:
+            break
+        start = end - overlap
+        if start < 0:
+            start = 0
+    return chunks
+
+# ---------------------- Embedding + FAISS ----------------------
+
+def ensure_faiss():
+    if faiss is None:
+        raise RuntimeError(
+            "faiss is not installed. Run `pip install faiss-cpu` (or faiss-gpu)."
+        )
+
+
+def build_index(pdf_paths: List[Path], index_dir: Path, model_name: str = "sentence-transformers/all-MiniLM-L6-v2") -> None:
+    index_dir.mkdir(parents=True, exist_ok=True)
+    index_path = index_dir / "vectors.faiss"
+    meta_path = index_dir / "metadata.pkl"
+
+    log("Loading embedding model ...")
+    embedder = SentenceTransformer(model_name)
+
+    meta: List[Chunk] = []
+    vectors: List[np.ndarray] = []
+
+    log(f"Extracting & chunking {len(pdf_paths)} PDF(s) ...")
+    for pdf in pdf_paths:
+        pages = extract_pdf_pages(pdf)
+        for page_no, page_text in pages:
+            for j, ch in enumerate(chunk_text(page_text)):
+                cid = f"{pdf.name}-p{page_no}-c{j}"
+                meta.append(Chunk(text=ch, file=pdf.name, page=page_no, chunk_id=cid))
+                vectors.append(embedder.encode(ch, convert_to_numpy=True, normalize_embeddings=True))
+
+    if not vectors:
+        raise RuntimeError("No text extracted from PDFs. Check your files.")
+
+    ensure_faiss()
+    dim = vectors[0].shape[0]
+    index = faiss.IndexFlatIP(dim)  # cosine with normalized vectors -> inner product
+    mat = np.vstack(vectors).astype("float32")
+    index.add(mat)
+
+    log(f"Saving index to {index_path} and metadata to {meta_path} ...")
+    faiss.write_index(index, str(index_path))
+    with open(meta_path, "wb") as f:
+        pickle.dump({
+            "meta": meta,
+            "model_name": model_name,
+        }, f)
+
+    log(f"Done. Indexed {len(meta)} chunks.")
+
+
+def load_index(index_dir: Path) -> Tuple[Any, List[Chunk], str]:
+    ensure_faiss()
+    index_path = index_dir / "vectors.faiss"
+    meta_path = index_dir / "metadata.pkl"
+    if not index_path.exists() or not meta_path.exists():
+        raise FileNotFoundError("Index not found. Run the build command first.")
+    index = faiss.read_index(str(index_path))
+    with open(meta_path, "rb") as f:
+        data = pickle.load(f)
+    meta: List[Chunk] = data["meta"]
+    model_name: str = data["model_name"]
+    return index, meta, model_name
+
+
+def search(index, meta: List[Chunk], embedder: SentenceTransformer, query: str, k: int = 5) -> List[Tuple[Chunk, float]]:
+    q = embedder.encode(query, convert_to_numpy=True, normalize_embeddings=True).astype("float32")
+    D, I = index.search(q.reshape(1, -1), k)
+    results: List[Tuple[Chunk, float]] = []
+    for idx, score in zip(I[0], D[0]):
+        if idx == -1:
+            continue
+        results.append((meta[int(idx)], float(score)))
+    return results
+
+# ---------------------- LLM Answering ----------------------
+
+def format_context(snippets: List[Tuple[Chunk, float]]):
+    lines = []
+    for i, (ch, score) in enumerate(snippets, start=1):
+        lines.append(
+            f"[Source {i} | {ch.file} p.{ch.page} | score={score:.3f}]\n{ch.text}"
+        )
+    return "\n\n".join(lines)
+
+
+SYSTEM_PROMPT = (
+    "You are StudyMate, a helpful academic assistant. "
+    "Answer the user's question using only the provided sources. "
+    "Cite sources inline as [Source N] and avoid fabricating facts. "
+    "If the answer isn't present, say so and suggest where to look in the documents."
+)
+
+
+def call_openai(messages: List[Dict[str, str]], model: str = OPENAI_MODEL_DEFAULT, temperature: float = 0.1) -> str:
+    """Call OpenAI Chat Completions (SDK v1.x)."""
+    try:
+        from openai import OpenAI
+    except Exception as e:
+        raise RuntimeError("openai package not installed. Run `pip install openai`. ")
+
+    client = OpenAI()
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=temperature,
+        messages=messages,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+def answer_question(index_dir: Path, question: str, k: int = 5, model_name: str | None = None, openai_model: str = OPENAI_MODEL_DEFAULT) -> Dict[str, Any]:
+    index, meta, stored_model = load_index(index_dir)
+    emb_model_name = model_name or stored_model
+    embedder = SentenceTransformer(emb_model_name)
+
+    retrieved = search(index, meta, embedder, question, k=k)
+    context = format_context(retrieved)
+
+    user_prompt = (
+        "Answer the question using the sources below. Be concise and cite as [Source N].\n\n"
+        f"Question: {question}\n\n"
+        f"Sources:\n{context}"
+    )
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    answer = call_openai(messages, model=openai_model)
+
+    return {
+        "question": question,
+        "answer": answer,
+        "citations": [
+            {
+                "source_id": i + 1,
+                "file": ch.file,
+                "page": ch.page,
+                "score": score,
+                "chunk_id": ch.chunk_id,
+            }
+            for i, (ch, score) in enumerate(retrieved)
+        ],
+    }
+
+# ---------------------- CLI ----------------------
+
+def build_cmd(args: argparse.Namespace) -> None:
+    pdfs: List[Path] = []
+    if args.pdf_dir:
+        pdfs.extend(sorted(Path(args.pdf_dir).glob("*.pdf")))
+    if args.pdf:
+        pdfs.extend([Path(p) for p in args.pdf])
+    pdfs = [p for p in pdfs if p.exists()]
+    if not pdfs:
+        raise SystemExit("No PDFs found. Use --pdf_dir or --pdf.")
+
+    build_index(pdfs, Path(args.index_dir), model_name=args.embed_model)
+
+
+def ask_cmd(args: argparse.Namespace) -> None:
+    res = answer_question(Path(args.index_dir), args.query, k=args.k, openai_model=args.openai_model)
+    if console:
+        console.print(Panel.fit(res["answer"], title="Answer", subtitle="StudyMate"))
+        t = Table(title="Citations")
+        t.add_column("#")
+        t.add_column("File")
+        t.add_column("Page")
+        t.add_column("Score")
+        for c in res["citations"]:
+            t.add_row(str(c["source_id"]), c["file"], str(c["page"]), f"{c["score"]:.3f}")
+        console.print(t)
+    else:
+        print("\n=== Answer ===\n" + res["answer"]) 
+        print("\n=== Citations ===")
+        for c in res["citations"]:
+            print(f"[{c['source_id']}] {c['file']} p.{c['page']} (score={c['score']:.3f})")
+
+
+def chat_cmd(args: argparse.Namespace) -> None:
+    log("Entering StudyMate chat. Type 'exit' to quit.")
+    while True:
+        try:
+            q = input("\nYour question: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not q or q.lower() in {"exit", "quit", ":q"}:
+            break
+        res = answer_question(Path(args.index_dir), q, k=args.k, openai_model=args.openai_model)
+        if console:
+            console.print(Panel.fit(res["answer"], title="Answer", subtitle="StudyMate"))
+        else:
+            print("\n=== Answer ===\n" + res["answer"]) 
+        # also print short citation list
+        cites = ", ".join([f"[Source {c['source_id']}: {c['file']} p.{c['page']}]" for c in res["citations"]])
+        print("Citations:", cites)
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="StudyMate: PDF Q&A")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--index_dir", default="./index", help="Directory to store / read index")
+
+    pb = sub.add_parser("build", parents=[common], help="Build vector index from PDFs")
+    pb.add_argument("--pdf_dir", default=None, help="Directory containing PDFs")
+    pb.add_argument("--pdf", nargs="*", help="Specific PDF path(s)")
+    pb.add_argument("--embed_model", default="sentence-transformers/all-MiniLM-L6-v2", help="Sentence-Transformers model name")
+    pb.set_defaults(func=build_cmd)
+
+    pa = sub.add_parser("ask", parents=[common], help="Ask a single question")
+    pa.add_argument("query", help="Your question")
+    pa.add_argument("--k", type=int, default=5, help="Top-k chunks to retrieve")
+    pa.add_argument("--openai_model", default=OPENAI_MODEL_DEFAULT, help="OpenAI chat model")
+    pa.set_defaults(func=ask_cmd)
+
+    pc = sub.add_parser("chat", parents=[common], help="Interactive Q&A loop")
+    pc.add_argument("--k", type=int, default=5, help="Top-k chunks to retrieve")
+    pc.add_argument("--openai_model", default=OPENAI_MODEL_DEFAULT, help="OpenAI chat model")
+    pc.set_defaults(func=chat_cmd)
+
+    return p.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args(sys.argv[1:])
+    args.func(args)
